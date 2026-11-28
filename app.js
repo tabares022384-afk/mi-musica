@@ -675,8 +675,12 @@
       // La canción donde ibas queda lista: el primer ▶ suena de inmediato
       const id = S.cola[Math.max(0, S.pos)], c = id && S.canciones.get(id);
       if (c && !S.actual) archivoDe(c).then(f => { S._pre = { id, f }; }).catch(() => {});
-      if (S.config.autoEscaneo) escanear('auto');
+      // Versión 13: en la app instalada los datos salen del catálogo de Android; si quedaron canciones «pendientes»
+      // se completan con una sola consulta (segundos), sin abrir archivo por archivo.
+      const pendAndroid = NATIVO && [...S.canciones.values()].some(c => c.origen === 'android' && c.pendienteDatos);
+      if (S.config.autoEscaneo || pendAndroid) escanear('auto');
       releerUnaVez().then(completarDatos);
+      if (NATIVO) setTimeout(completarAndroid, 1500);
     });
   }
   // Versión 7: las canciones que nunca se leyeron bien (versiones anteriores las marcaban como leídas aunque fallara)
@@ -686,7 +690,7 @@
     // Versión 10: el lector nuevo entiende géneros por número, ID3v1, FLAC y OGG. Se releen UNA vez solo las canciones
     // que quedaron sin género (las que tienen género corregido a mano no se tocan).
     if (!(await DB.leerConfig('ajuste10', false))) {
-      const sin = [...S.canciones.values()].filter(c => !c.genero && !(c.editados && 'genero' in c.editados) && !c.pendienteDatos);
+      const sin = [...S.canciones.values()].filter(c => c.origen !== 'android' && !c.genero && !(c.editados && 'genero' in c.editados) && !c.pendienteDatos);
       sin.forEach(c => { c.pendienteDatos = 1; delete c.errorDatos; });
       for (let i = 0; i < sin.length; i += 300) await DB.varios('canciones', sin.slice(i, i + 300));
       await DB.guardarConfig('ajuste10', true);
@@ -875,12 +879,15 @@
       if (av) av.texto(`🎵 ${miles(lista.length)} canciones en el catálogo`, 'Comparando con las que ya conoce la app…');
       const enApp = new Map([...S.canciones.values()].filter(c => c.origen === 'android').map(c => [(c.ruta || '').toLowerCase(), c]));
       const disco = new Map(lista.map(x => [x.ruta.toLowerCase(), x]));
-      const nuevas = [], modificadas = [], faltan = [], movidas = [];
+      const nuevas = [], modificadas = [], faltan = [], movidas = [], refrescadas = [];
       for (const [k, x] of disco) {
         const c = enApp.get(k);
         if (!c) nuevas.push(x);
+        else if (c.pendienteDatos) refrescadas.push(datosDeAndroid(c, x));   // pendiente: se completa con el catálogo, sin abrir el archivo
         else if (c.tamano !== x.tamano || c.mtime !== x.modificado || c._genAndroid !== sinDato(x.genero) || c._albAndroid !== sinDato(x.album)) modificadas.push([c, x]);
       }
+      for (let i = 0; i < refrescadas.length; i += 300) await DB.varios('canciones', refrescadas.slice(i, i + 300));
+      if (refrescadas.length) { cambioDatos(); if (av) av.texto(`🏷️ ${miles(refrescadas.length)} canciones completadas con los datos de Android`, ''); }
       for (const [k, c] of enApp) if (!disco.has(k)) faltan.push(c);
       for (let i = faltan.length - 1; i >= 0; i--) {
         const c = faltan[i], j = nuevas.findIndex(x => (x.nombre || '').toLowerCase() === (c.archivo || '').toLowerCase() && x.tamano === c.tamano);
@@ -893,14 +900,14 @@
       S._dif = dif;
       await DB.guardarConfig('ultimoEscaneo', ahora()); S.ultimoEscaneo = ahora();
       if (av) av.fin();
-      if (!dif.hayCambios) { if (manual) { cerrarModal(); toast(`✅ Al día · ${miles(lista.length)} canciones`); } return; }
+      if (!dif.hayCambios) { if (refrescadas.length) pintar(); if (manual) { cerrarModal(); toast(`✅ Al día · ${miles(lista.length)} canciones`); } return; }
       if (totalApp === 0 || !faltan.length || (modo === 'auto' && !sospechoso)) { await aplicarAndroid(dif, modo); return; }
       mostrarEscaneo(dif);
     } catch (e) {
       if (av) av.fin();
       cerrarModal();
       if (manual) toast('⚠️ ' + (e.message || e), true);
-    } finally { S.escaneando = false; }
+    } finally { S.escaneando = false; setTimeout(completarAndroid, 300); }
   }
   function datosDeAndroid(c, x) {
     const n = Etiquetas.desdeNombre(x.nombre || c.archivo || '');
@@ -915,6 +922,7 @@
     c._genAndroid = sinDato(x.genero); c._albAndroid = sinDato(x.album);
     c.tamano = x.tamano; c.mtime = x.modificado; c.duracion = Math.round((x.duracionMs || 0) / 100) / 10;
     c.idAndroid = x.id; c.datosLeidos = 2; c.tipoEtiqueta = 'Android'; delete c.pendienteDatos;
+    delete c.archivoLeido; delete c.errorArchivo;   // si cambió, lo que falte se vuelve a buscar dentro del archivo
     const partes = (x.ruta || '').split('/'); c.carpeta = partes.length > 1 ? partes[partes.length - 2] : '';
     return c;
   }
@@ -948,6 +956,7 @@
     toast(`🎵 +${miles(dif.nuevas.length)} nuevas · ${miles(dif.modificadas.length)} actualizadas · ${miles(dif.faltan.length)} ya no están${recuperadas.length ? ` · ${recuperadas.length} con su trayectoria` : ''}`);
     if (dif.totalApp === 0 && dif.nuevas.length && location.hash !== '#/biblioteca') location.hash = '#/biblioteca';
     pintar();
+    setTimeout(completarAndroid, 300);
   }
 
   async function escanear(modo) {
@@ -1044,7 +1053,8 @@
   // Muestra una barrita arriba. Si la app se cierra, sigue la próxima vez donde iba. Nunca pisa lo que Edwin corrigió.
   async function completarDatos() {
     if (S.completando) return;
-    const pend = [...S.canciones.values()].filter(c => c.pendienteDatos);
+    // Las canciones del catálogo de Android nunca se leen archivo por archivo (eso era lo que se demoraba y no contaba)
+    const pend = [...S.canciones.values()].filter(c => c.pendienteDatos && c.origen !== 'android');
     if (!pend.length) return;
     S.completando = true;
     const barra = $('#fondo'), total = pend.length, inicio = Date.now();
@@ -1060,7 +1070,7 @@
     const conTiempo = (p, ms) => Promise.race([p, new Promise((_, mal) => setTimeout(() => mal(new Error('tardó demasiado')), ms))]);
     mostrar();
     try {
-      while (S.escaneando) { mostrar('Esperando a que termine el escaneo'); await new Promise(r => setTimeout(r, 1000)); }
+      while (S.escaneando) { if (barra) barra.innerHTML = `🏷️ Primero termina la búsqueda de canciones; luego se completan los datos de ${miles(total)}…`; await new Promise(r => setTimeout(r, 1000)); }
       for (let i = 0; i < pend.length; i += 6) {
         if (S.carpeta && !S.permiso && pend.slice(i, i + 6).some(c => c.origen === 'carpeta')) break;   // sin permiso: se sigue después, donde iba
         await Promise.all(pend.slice(i, i + 6).map(async c => {
@@ -1083,7 +1093,68 @@
       if (barra) barra.hidden = true;
       pintar();
       // Si mientras tanto llegaron canciones nuevas (otro escaneo), se siguen con ellas
-      if (S.permiso && [...S.canciones.values()].some(c => c.pendienteDatos && (c.errorDatos || 0) < 3 && !pend.includes(c))) setTimeout(completarDatos, 500);
+      if (S.permiso && [...S.canciones.values()].some(c => c.pendienteDatos && c.origen !== 'android' && (c.errorDatos || 0) < 3 && !pend.includes(c))) setTimeout(completarDatos, 500);
+    }
+  }
+
+  // ======== App instalada: lo que el catálogo de Android NO trae (artista, género…) se busca DENTRO del archivo ========
+  // Igual que las apps de música más completas: se leen solo los pedacitos donde van los datos (no la canción entera),
+  // una sola vez por canción. Nunca se escribe en el archivo y nunca se pisa lo que Edwin corrigió a mano.
+  async function archivoAndroid(c) {
+    let tam = c.tamano || 0;
+    if (!tam) tam = (await Bib.trozo({ ruta: c.ruta, desde: 0, largo: 0 })).tamano || 0;
+    const pedir = async (a, b) => {
+      const r = await Bib.trozo({ ruta: c.ruta, desde: a, largo: Math.max(0, b - a) });
+      const bin = atob(r.datos || ''), u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      return u.buffer;
+    };
+    return { name: c.archivo || (c.ruta || '').split('/').pop(), size: tam, slice: (a, b) => ({ arrayBuffer: () => pedir(a, Math.min(b, tam)) }) };
+  }
+  const CAMPOS_ARCHIVO = ['artista', 'genero', 'album', 'anio'];
+  const faltaEnAndroid = c => c.origen === 'android' && !c.archivoLeido && CAMPOS_ARCHIVO.slice(0, 2).some(k => !c[k] && !(c.editados && k in c.editados));
+  async function completarAndroid() {
+    if (!NATIVO || !Bib || S.completandoA) return;
+    const pend = [...S.canciones.values()].filter(faltaEnAndroid);
+    if (!pend.length) return;
+    S.completandoA = true;
+    const barra = $('#fondo'), total = pend.length, inicio = Date.now();
+    let hechas = 0, mejoradas = 0, lote = [], viejo = false;
+    const mostrar = () => {
+      if (!barra) return;
+      barra.hidden = false;
+      const seg = hechas ? (Date.now() - inicio) / 1000 / hechas * (total - hechas) : 0;
+      const falta = !hechas ? 'calculando…' : seg < 60 ? 'menos de 1 min' : `unos ${Math.ceil(seg / 60)} min`;
+      barra.innerHTML = `🏷️ Buscando artista y género dentro de los archivos: <b>${miles(hechas)}</b> de ${miles(total)} · ${miles(mejoradas)} completadas · faltan ${falta}<i style="width:${Math.max(1, hechas / total * 100)}%"></i>`;
+    };
+    const conTiempo = (p, ms) => Promise.race([p, new Promise((_, mal) => setTimeout(() => mal(new Error('tardó demasiado')), ms))]);
+    try {
+      while (S.escaneando) { if (barra) { barra.hidden = false; barra.innerHTML = `🏷️ Primero termina la búsqueda de canciones; luego se completan ${miles(total)}…`; } await new Promise(r => setTimeout(r, 1000)); }
+      mostrar();
+      for (let i = 0; i < pend.length && !viejo; i += 4) {
+        await Promise.all(pend.slice(i, i + 4).map(async c => {
+          try {
+            const t = await conTiempo(archivoAndroid(c).then(f => Etiquetas.leerDatos(f)), 12000);
+            let algo = false;
+            for (const k of CAMPOS_ARCHIVO) if (!c[k] && t[k] && !(c.editados && k in c.editados)) { c[k] = t[k]; algo = true; }
+            if (algo) mejoradas++;
+            c.archivoLeido = 1; c.tipoEtiqueta = 'Android + ' + (t._tipo || 'archivo'); delete c.errorArchivo;
+          } catch (e) {
+            if (/not implemented|no implementado/i.test(e.message || '')) { viejo = true; return; }   // APK viejo sin el lector
+            c.errorArchivo = (c.errorArchivo || 0) + 1; if (c.errorArchivo >= 2) c.archivoLeido = 1;
+          }
+          lote.push(c); hechas++;
+        }));
+        mostrar();
+        if (lote.length >= 40 || i + 4 >= pend.length) { await DB.varios('canciones', lote); lote = []; cambioDatos(); }
+        if (hechas % 400 === 0 && /biblioteca|listas|top/.test(location.hash)) pintar();
+      }
+      if (lote.length) { await DB.varios('canciones', lote); cambioDatos(); }
+      if (!viejo && hechas) toast(`🏷️ ${miles(mejoradas)} de ${miles(hechas)} canciones recuperaron artista o género leyendo el archivo`);
+    } finally {
+      S.completandoA = false;
+      if (barra) barra.hidden = true;
+      pintar();
     }
   }
 
@@ -1287,6 +1358,7 @@
     else L.push(`Carpetas: ${S.raices.map(r => `${r.h.name}${r.ok ? '' : ' (sin permiso)'}`).join(', ') || 'ninguna'} · permiso: ${S.permiso ? 'sí' : 'no'}`);
     L.push(`Con género: ${t.length - sinGen.length} · sin género: ${sinGen.length} · con categoría: ${t.length - sinCat.length} · con año: ${t.filter(c => anioDe(c)).length}`);
     L.push(`Pendientes de leer: ${t.filter(c => c.pendienteDatos).length} · con error al leer: ${t.filter(c => c.errorDatos).length}`);
+    L.push(`Sin artista: ${t.filter(c => !c.artista).length} · sin género: ${t.filter(c => !c.genero).length} · revisadas dentro del archivo: ${t.filter(c => c.archivoLeido).length} · por revisar: ${t.filter(faltaEnAndroid).length}`);
     L.push(`Tipos de archivo: ${cuenta(t, ext).map(([k, n]) => `${k} ${n}`).join(', ')}`);
     L.push(`Datos internos: ${cuenta(t, c => c.tipoEtiqueta || 'sin leer con v10').map(([k, n]) => `${k} ${n}`).join(', ')}`);
     L.push(`Sin género por tipo de archivo: ${cuenta(sinGen, ext).map(([k, n]) => `${k} ${n}`).join(', ')}`);
@@ -1330,12 +1402,13 @@
       <div class="portada" style="background:${color(cat || c.artista)}">${esc(iniciales(c))}</div>
       <div><p class="r-titulo">${esc(c.titulo || c.archivo)}</p><p class="r-artista">${partesArtista(c.artista).length ? partesArtista(c.artista).map(n => `<a href="${enlaceArtista(n)}" class="enlace-artista">${esc(n)}</a>`).join(' · ') : 'Sin artista'}</p></div>
       <div class="chips solo-normal" style="justify-content:center">${cat ? `<a class="etq" href="${enlaceAlbum(cat)}" style="text-decoration:none;color:inherit">💿 ${esc(cat)}</a>` : ''}${c.genero ? `<button class="etq" data-accion="irGenero" data-v="${esc(c.genero)}" style="cursor:pointer">🎸 ${esc(c.genero)}</button>` : ''}${anioDe(c) ? `<button class="etq" data-accion="irAnio" data-v="${anioDe(c)}" style="cursor:pointer">${anioDe(c)}</button>` : ''}<span class="etq estatus">${e.nombre}</span></div>
+      <div class="mando-fijo"><p class="mf-titulo">${esc(c.titulo || c.archivo)}<span> · ${esc(c.artista || '')}</span></p>
       <div class="progreso"><input type="range" id="barraTiempo" min="0" step="1" aria-label="Avance de la canción"><div class="tiempos"><span id="tActual">0:00</span><span id="tTotal">0:00</span></div></div>
       <div class="controles">
         <button class="ctl" data-accion="anterior" aria-label="Anterior">⏮</button>
         <button class="ctl play" data-accion="playPausa" aria-label="Reproducir o pausar">${audio.paused ? '▶' : '⏸'}</button>
         <button class="ctl" data-accion="siguiente" aria-label="Siguiente">⏭</button>
-      </div>
+      </div></div>
       <div class="fila-iconos">
         <button class="ib corazon${c.favorita ? ' on' : ''}" data-accion="favorita" data-id="${esc(c.id)}" aria-label="Favorita">${c.favorita ? '❤' : '♡'}</button>
         <button class="ib solo-normal${S.azar ? ' on' : ''}" data-accion="azar" aria-label="Al azar">🔀</button>
@@ -1646,7 +1719,7 @@
       <label class="opcion"><input type="checkbox" data-ajuste="pantallaEncendida"${S.config.pantallaEncendida ? ' checked' : ''}> Pantalla siempre encendida en modo carro</label>
       <div class="campo"><label>Recordarme el respaldo cada</label><select data-ajuste-num="diasRespaldo">${[1, 3, 7, 15, 30].map(n => `<option value="${n}"${(S.config.diasRespaldo || 7) === n ? ' selected' : ''}>${n} ${n === 1 ? 'día' : 'días'}</option>`).join('')}</select></div>
       <button class="opcion" data-accion="tema"><span class="ic">🌓</span>Cambiar a modo ${document.documentElement.dataset.tema === 'claro' ? 'oscuro' : 'claro'}</button></div>
-      <p class="suave peq" id="espacio"></p><p class="suave peq">Mi Música · versión 12 · ${miles(S.canciones.size)} canciones${S.memoria.size ? ` · ${miles(S.memoria.size)} recordadas fuera de la app` : ''}</p>`;
+      <p class="suave peq" id="espacio"></p><p class="suave peq">Mi Música · versión 13 · ${miles(S.canciones.size)} canciones${S.memoria.size ? ` · ${miles(S.memoria.size)} recordadas fuera de la app` : ''}</p>`;
   };
 
   // ---------------------------------------------------------------- ventanas
@@ -1785,16 +1858,18 @@
       <p class="ayuda">Las listas ⚡ inteligentes se llenan solas con sus reglas; por eso no aparecen aquí.</p>
       <button class="btn sec" data-accion="cerrar">Listo</button>`);
   }
-  // Cola visible en «Sonando»: las próximas 20 canciones
+  // Cola visible en «Sonando»: las próximas 1.000 canciones. ⋮ abre el menú de la canción («Reproducir a continuación»…)
+  const COLA_VISIBLE = 1000;
   function colaHtml() {
     if (!S.cola.length || S.pos < 0) return '';
-    const sig = S.cola.slice(S.pos + 1, S.pos + 21).map((id, k) => [S.pos + 1 + k, S.canciones.get(id)]).filter(x => x[1]);
+    const sig = S.cola.slice(S.pos + 1, S.pos + 1 + COLA_VISIBLE).map((id, k) => [S.pos + 1 + k, S.canciones.get(id)]).filter(x => x[1]);
     if (!sig.length) return '';
     return `<div class="cola solo-normal" id="colaSonando"><div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:8px 0">☰ A continuación</h3>
       <span class="suave peq">${miles(S.cola.length - S.pos - 1)} en cola</span></div>
       <div class="lista">${sig.map(([p, c], k) => `<div class="cancion" data-accion="sonarPos" data-p="${p}"><div class="rank">${k + 1}</div>
         <div class="c-txt"><b>${esc(c.titulo || c.archivo)}</b><span>${esc(c.artista || '')}${categoriaDe(c) ? ' · ' + esc(categoriaDe(c)) : ''}</span></div>
-        <div class="c-der">${k ? `<button class="mas-btn" data-accion="subirCola" data-p="${p}" aria-label="Subir">⬆</button>` : ''}<button class="mas-btn" data-accion="quitarCola" data-p="${p}" aria-label="Quitar de la cola">✖</button></div></div>`).join('')}</div></div>`;
+        <div class="c-der"><button class="mas-btn" data-accion="menuCancion" data-id="${esc(c.id)}" aria-label="Más opciones">⋮</button><button class="mas-btn" data-accion="quitarCola" data-p="${p}" aria-label="Quitar de la cola">✖</button></div></div>`).join('')}</div>
+      ${S.cola.length - S.pos - 1 > COLA_VISIBLE ? `<p class="suave peq">… y ${miles(S.cola.length - S.pos - 1 - COLA_VISIBLE)} más después de estas ${miles(COLA_VISIBLE)}</p>` : ''}</div>`;
   }
   function refrescarCola() {
     const el = $('#colaSonando');
@@ -2066,7 +2141,11 @@
     },
     actualizarSi() { cerrarModal(); S._modo = 'actualizar'; $('#elegirCarpeta').click(); },
     conectarCarpeta, escanear() { escanear('manual'); }, escanearCompleto() { escanear('completo'); },
-    releerTodas() { if (NATIVO) escanearAndroid('manual'); else releerTodas(); },
+    async releerTodas() {
+      if (!NATIVO) return releerTodas();
+      for (const c of S.canciones.values()) if (c.origen === 'android') { delete c.archivoLeido; delete c.errorArchivo; }
+      await escanearAndroid('manual');   // al terminar busca dentro de los archivos lo que falte
+    },
     async diagnostico() {
       const t = diagnosticoTexto();
       let copiado = false;
@@ -2139,6 +2218,20 @@
   // ---------------------------------------------------------------- navegación
   const TITULOS = { sonando: 'Sonando', biblioteca: 'Biblioteca', listas: 'Listas', lista: 'Lista', top: 'Estatus y ranking', historial: 'Historial', mas: 'Más', resumen: 'Mi resumen', artista: 'Artista', album: 'Álbum' };
   const decodificar = s => { try { return decodeURIComponent(s || ''); } catch (e) { return s || ''; } };
+  // El mando fijo de «Sonando» se pega justo debajo de la barra de arriba (y de la barrita de avance, si está)
+  (() => {
+    const barraSup = document.querySelector('.barra'), fondo = $('#fondo');
+    const medir = () => document.documentElement.style.setProperty('--alto-barra', ((barraSup ? barraSup.offsetHeight : 0) + (fondo && !fondo.hidden ? fondo.offsetHeight : 0)) + 'px');
+    if (window.ResizeObserver) { const ro = new ResizeObserver(medir); if (barraSup) ro.observe(barraSup); if (fondo) ro.observe(fondo); }
+    medir();
+    window.addEventListener('scroll', pegarMando, { passive: true });
+  })();
+  // Cuando queda pegado arriba se hace más compacto y muestra el nombre de la canción
+  function pegarMando() {
+    const m = document.querySelector('.mando-fijo'); if (!m) return;
+    const tope = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--alto-barra')) || 0;
+    m.classList.toggle('pegado', window.scrollY > 0 && m.getBoundingClientRect().top <= tope + 1);
+  }
   function pintar() {
     const partes = (location.hash || '#/sonando').slice(2).split('/');
     const r = P[partes[0]] ? partes[0] : 'sonando';
@@ -2149,7 +2242,7 @@
     $('#titulo').textContent = TITULOS[r] || 'Mi Música';
     $('#atras').hidden = !['lista', 'historial', 'resumen', 'artista', 'album'].includes(r);
     document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('activo', a.dataset.r === r || (r === 'lista' && a.dataset.r === 'listas') || (r === 'historial' && a.dataset.r === 'mas') || (r === 'resumen' && a.dataset.r === 'top') || ((r === 'artista' || r === 'album') && a.dataset.r === 'biblioteca')));
-    pintarMini(); actualizarProgreso();
+    pintarMini(); actualizarProgreso(); pegarMando();
     if (r === 'mas') DB.espacio().then(e => { const p = $('#espacio'); if (p && e) p.textContent = `Espacio usado por la app: ${(e.usage / 1073741824).toFixed(2)} GB de ${(e.quota / 1073741824).toFixed(0)} GB que el teléfono le permite.`; });
   }
   window.addEventListener('hashchange', () => { if (location.hash !== '#/biblioteca') S.limite = 150; pintar(); });

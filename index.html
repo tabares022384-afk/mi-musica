@@ -27,7 +27,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .barra h1{font-size:1.2rem;margin:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ico-btn{all:unset;cursor:pointer;min-width:48px;min-height:48px;display:grid;place-items:center;font-size:1.5rem;border-radius:12px}
 .ico-btn:active{background:var(--panel2)}
-main{max-width:980px;margin:0 auto;padding:14px 16px;overflow-x:hidden}
+main{max-width:980px;margin:0 auto;padding:14px 16px;overflow-x:hidden;overflow-x:clip}/* clip: deja que el mando de Sonando se quede pegado arriba */
 .abajo{position:fixed;bottom:0;left:0;right:0;z-index:6;background:var(--panel);border-top:1px solid var(--linea);display:grid;
   grid-template-columns:repeat(5,1fr);padding-bottom:env(safe-area-inset-bottom)}
 .abajo a{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:68px;color:var(--suave);text-decoration:none;
@@ -98,6 +98,23 @@ button.etq{font:inherit;font-size:.8rem;font-weight:800;color:inherit}
 .ctl{all:unset;cursor:pointer;width:76px;height:76px;border-radius:50%;display:grid;place-items:center;font-size:2.1rem;background:var(--panel2);border:2px solid var(--linea)}
 .ctl.play{width:100px;height:100px;font-size:2.8rem;background:var(--acento);color:var(--acento-t);border:0}
 .ctl:active{transform:scale(.94)}
+/* Mando fijo: ⏮ ⏯ ⏭ y la barra de tiempo se quedan arriba al bajar por la cola */
+.mando-fijo{position:sticky;top:var(--alto-barra,0px);z-index:4;width:100%;max-width:560px;background:var(--bg);display:flex;flex-direction:column;align-items:center;gap:4px;padding:2px 0 6px}
+.mf-titulo{display:none;margin:6px 0 0;font-weight:800;font-size:.95rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.mf-titulo span{color:var(--suave);font-weight:600}
+body:not(.carro) .mando-fijo.pegado{border-bottom:1px solid var(--linea);box-shadow:0 8px 12px -10px rgba(0,0,0,.6)}
+body:not(.carro) .mando-fijo.pegado .mf-titulo{display:block}
+body:not(.carro) .mando-fijo.pegado .ctl{width:56px;height:56px;font-size:1.5rem}
+body:not(.carro) .mando-fijo.pegado .ctl.play{width:68px;height:68px;font-size:1.9rem}
+body:not(.carro) .mando-fijo.pegado .progreso input[type=range]{min-height:30px}
+body:not(.carro) .mando-fijo.pegado .controles{margin:0}
+/* Cola de «Sonando»: letra un poco más pequeña para que quepan más */
+.cola{width:100%;max-width:560px;text-align:left}
+.cola .cancion{grid-template-columns:38px 1fr auto;gap:6px;min-height:52px;padding:4px 2px 4px 6px;border-radius:12px}
+.cola .c-txt b{font-size:.9rem}
+.cola .c-txt span{font-size:.76rem}
+.cola .rank{font-size:.78rem}
+.cola .mas-btn{min-width:40px;min-height:44px;font-size:1.2rem}
 .fila-iconos{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
 .ib{all:unset;cursor:pointer;min-width:58px;min-height:58px;border-radius:16px;display:grid;place-items:center;font-size:1.6rem;background:var(--panel2);border:2px solid var(--linea)}
 .ib.on{border-color:var(--acento);color:var(--acento)}
